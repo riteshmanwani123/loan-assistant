@@ -1,0 +1,177 @@
+!pip install --quiet requests beautifulsoup4 tqdm sentence-transformers faiss-cpu openai tiktoken
+
+
+import os, re, json, time
+import requests
+from bs4 import BeautifulSoup
+from tqdm.auto import tqdm
+from sentence_transformers import SentenceTransformer
+import numpy as np
+import faiss
+import openai
+
+# Constants -
+HEADERS = {"User-Agent": "LoanAssistantBot/1.0 (+https://example.com)"}
+loan_urls = [
+    "https://bankofmaharashtra.bank.in/personal-banking/loans/home-loan",
+    "https://bankofmaharashtra.bank.in/personal-banking/loans/personal-loan",
+    "https://bankofmaharashtra.bank.in/topup-home-loan",
+    "https://bankofmaharashtra.bank.in/maha-super-flexi-housing-loan-scheme",
+    
+    ]
+os.makedirs("kb", exist_ok=True)
+
+# Helper to extract main text cleanly -
+def extract_text_from_url(url):
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=15)
+        if r.status_code != 200:
+            print(" Failed:", url)
+            return ""
+        soup = BeautifulSoup(r.text, "html.parser")
+        for tag in soup(["script", "style", "nav", "footer", "noscript", "form", "svg", "header"]):
+            tag.decompose()
+        
+        candidates = soup.find_all(["main", "article"])
+        if not candidates:
+            candidates = soup.find_all("div")
+        best_text, best_len = "", 0
+        for c in candidates:
+            text = re.sub(r"\s+", " ", c.get_text(separator=" ", strip=True))
+            if len(text) > best_len:
+                best_text, best_len = text, len(text)
+        if best_len < 200:  
+            best_text = re.sub(r"\s+", " ", soup.get_text(separator=" ", strip=True))
+        return best_text.strip()
+    except Exception as e:
+        print(" Error scraping", url, e)
+        return ""
+
+# Scrape and build knowledge base -
+kb_entries = []
+for url in tqdm(loan_urls, desc="Scraping loan pages"):
+    txt = extract_text_from_url(url)
+    if len(txt) < 100:
+        continue
+    kb_entries.append({"url": url, "text": txt})
+
+print(f" Collected {len(kb_entries)} valid loan documents.")
+with open("kb/raw.json", "w", encoding="utf-8") as f:
+    json.dump(kb_entries, f, indent=2, ensure_ascii=False)
+
+# Chunking 
+def chunk_text(text, chunk_size=400, overlap=80):
+    sentences = re.split(r'(?<=[\.\?\!])\s+', text)
+    chunks, current = [], ""
+    for s in sentences:
+        if len(current) + len(s) + 1 <= chunk_size:
+            current = (current + " " + s).strip()
+        else:
+            if current:
+                chunks.append(current)
+            if len(s) > chunk_size:
+                for i in range(0, len(s), chunk_size - overlap):
+                    chunks.append(s[i:i + (chunk_size - overlap)])
+                current = ""
+            else:
+                current = s
+    if current:
+        chunks.append(current)
+    # add overlap (simple)
+    new_chunks = []
+    for i in range(len(chunks)):
+        start = max(0, i - 1)
+        combined = " ".join(chunks[start:i+1])
+        new_chunks.append(combined[:chunk_size*2])
+    return new_chunks
+
+chunks = []
+for doc in kb_entries:
+    parts = chunk_text(doc["text"], 400, 80)
+    for i, part in enumerate(parts):
+        chunks.append({"source_url": doc["url"], "chunk_id": f"{i}", "text": part})
+print(" Total chunks:", len(chunks))
+
+with open("kb/chunks.json", "w", encoding="utf-8") as f:
+    json.dump(chunks, f, indent=2, ensure_ascii=False)
+
+# Embedding & FAISS index -
+print("🔍 Loading embedding model...")
+model_name = "sentence-transformers/all-MiniLM-L6-v2"
+embed_model = SentenceTransformer(model_name)
+
+texts = [c["text"] for c in chunks]
+if len(texts) == 0:
+    raise ValueError("No text chunks found. Check scraping step.")
+
+embeddings = embed_model.encode(texts, convert_to_numpy=True, show_progress_bar=True).astype("float32")
+faiss.normalize_L2(embeddings)
+
+index = faiss.IndexFlatIP(embeddings.shape[1])
+index.add(embeddings)
+faiss.write_index(index, "kb/faiss_index.bin")
+np.save("kb/embeddings.npy", embeddings)
+with open("kb/metadata.json", "w", encoding="utf-8") as f:
+    json.dump(chunks, f, indent=2, ensure_ascii=False)
+
+print(" FAISS index created with", index.ntotal, "vectors.")
+
+# Retrieval -
+def retrieve(query, top_k=4):
+    q_emb = embed_model.encode([query], convert_to_numpy=True).astype("float32")
+    faiss.normalize_L2(q_emb)
+    D, I = index.search(q_emb, top_k)
+    results = []
+    for idx, score in zip(I[0], D[0]):
+        meta = chunks[idx]
+        results.append({"score": float(score), "text": meta["text"], "source": meta["source_url"]})
+    return results
+# OpenAI LLM (RAG answer) -
+OPENAI_API_KEY = ""
+if OPENAI_API_KEY:
+    openai.api_key = OPENAI_API_KEY
+
+def generate_answer_with_openai(question, contexts, model="gpt-4o-mini"):
+    if not OPENAI_API_KEY:
+        return " No API key set. Set OPENAI_API_KEY first."
+    ctx = "\n\n".join([f"Source: {c['source']}\n{c['text']}" for c in contexts])
+    prompt = (
+        f"You are a helpful assistant answering questions only using the provided context.\n"
+        f"If unsure, say 'I don't know based on the given documents.'\n\n"
+        f"Context:\n{ctx}\n\nQuestion: {question}\n\nAnswer:"
+    )
+    resp = openai.ChatCompletion.create(
+        model=model,
+        messages=[{"role":"user","content":prompt}],
+        temperature=0.0,
+        max_tokens=400
+    )
+    return resp["choices"][0]["message"]["content"].strip()
+
+# RAG Query Function -
+def rag_answer(question, top_k=3, use_openai=False):
+    results = retrieve(question, top_k)
+    if not results:
+        return {"answer": "No relevant results.", "sources": []}
+    if use_openai and OPENAI_API_KEY:
+        ans = generate_answer_with_openai(question, results)
+        return {"answer": ans, "sources": [r["source"] for r in results]}
+    else:
+        joined = "\n\n".join([f"From {r['source']}:\n{r['text']}" for r in results])
+        return {"answer": joined, "sources": [r["source"] for r in results]}
+
+# Example Queries -
+queries = [
+    "What is the interest rate for a Bank of Maharashtra home loan pa?",
+    "What is the maximum loan tenure for personal loans?",
+    "Are there special benefits for women applicants?",
+    "Tell me about the Maha Super Flexi Housing Loan Scheme?",
+    "Are there any processing fee concessions for women or defence personnel on home loans?"
+]
+
+for q in queries:
+    print("\n--- Query:", q)
+    res = rag_answer(q, use_openai=False)
+    print(res["answer"][:1500])
+
+print("\Run step-by-step in Colab.")

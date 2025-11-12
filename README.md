@@ -1,5 +1,5 @@
 # loan-assistant
-this is the Loan Assistant which may guide you through your query and questions and could be easily integrated with your workspace  
+this is the Loan Assistant which may guide you through your query and questions and could be easily integrated with your workspace. I have uploaded the 2 ways to execute this software either with the Google Colab(just the source code file ) or with VS Code 
 Requirements
 Python 3.10+ (3.8+ usually works but 3.10+ is recommended)
 ~8GB RAM (embedding large docs can be memory heavy)
@@ -14,6 +14,9 @@ chunking into kb/chunks.json
 embedding with sentence-transformers, saving embeddings and FAISS index
 retrieval (retrieve()), optional OpenAI RAG
 example queries / tests
+IF YOU USE THE FILES TO EXECUTE ON YOUR VS CODE
+REQUIREMENTS-requirements: 
+pip3 install requests beautifulsoup4 tqdm sentence-transformers faiss-cpu openai tiktoken streamlit numpy python-dotenv
 
 Optional) Add OpenAI API key for LLM RAG:
 OPENAI_API_KEY = "sk-..."
